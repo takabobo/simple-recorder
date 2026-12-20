@@ -134,14 +134,15 @@ details summary{cursor:pointer;min-height:44px;display:flex;align-items:center;f
     <ol>
       <li>伴奏トラックの「読込」で、伴奏のWAVかMP3を選ぶ</li>
       <li>録るトラック（歌など）の「●」を押して赤くする</li>
+      <li>途中から録るときは、波形の録りたい場所をタップして、そこに白い線を合わせる</li>
       <li>上の大きな「● 録音」で、伴奏が流れて録音が始まる</li>
       <li>歌い終わったら「■」で止める</li>
       <li>「▶」で聴いて、下のフェーダーで音量を合わせる</li>
       <li>「まとめて保存」で、全部まぜたWAVができる</li>
     </ol>
-    <p class="small">同じトラックに録り直すと、上書きされます。フェーダーはダブルタップで0dBに戻ります。</p>
+    <p class="small">同じトラックに録り直すと、録った時間のところだけが差し替わり、前後はそのまま残ります。ところどころ録り直して、一曲に仕上げられます。うまくいかなかったら「録音をひとつ戻す」で、直前の録音の前に戻せます。フェーダーはダブルタップで0dBに戻ります。</p>
   </details>
-  <div class="row" style="margin-top:8px"><button id="clear" class="danger">全部消す</button></div>
+  <div class="row" style="margin-top:8px"><button id="undo">録音をひとつ戻す</button><button id="clear" class="danger">全部消す</button></div>
 </section>
 </main>
 
@@ -267,6 +268,7 @@ function refresh() {
   $('#home').disabled = !!recording;
   $('#saveMix').disabled = !!recording || !TR.some(t => t.buf);
   $('#clear').disabled = !!recording;
+  $('#undo').disabled = !!recording || !lastRec;
   $('#latv').textContent = latMs + ' ms'; $('#lat').value = latMs;
 }
 
@@ -401,11 +403,38 @@ async function stopRec() {
   chunks = []; recording = null; cancelAnimationFrame(raf); clearMeters();
   try { await wake?.release(); } catch (e) {} wake = null;
   if (n < ctx.sampleRate * 0.3) { say('録音が短すぎたので、元のままにしました'); refresh(); return; }
-  const b = new AudioBuffer({length: n, numberOfChannels: 1, sampleRate: ctx.sampleRate});
-  b.copyToChannel(data, 0);
-  r.t.buf = b; r.t.pos = r.from; cursor = r.from;
-  say('録音しました。「▶」で聴いてみてください');
+  const {out, pos} = punchIn(r.t.buf, r.t.pos, data, r.from, ctx.sampleRate);
+  lastRec = {t: r.t, buf: r.t.buf, pos: r.t.pos};
+  const b = new AudioBuffer({length: out.length, numberOfChannels: 1, sampleRate: ctx.sampleRate});
+  b.copyToChannel(out, 0);
+  r.t.buf = b; r.t.pos = pos; cursor = r.from;
+  say('録ったところだけ差し替えました。「▶」で聴いてみてください');
   refresh(); store(r.t);
+}
+
+/* 録ったところだけ差し替える（パンチイン）。前後は残し、つなぎ目は10msでなめらかにする */
+function punchIn(old, oldPos, data, from, sr) {
+  const n = data.length;
+  if (!old || old.sampleRate !== sr) return {out: data, pos: from};
+  const o0 = Math.round(oldPos * sr), s0 = Math.round(from * sr);
+  const a = Math.min(o0, s0), e = Math.max(o0 + old.length, s0 + n);
+  const out = new Float32Array(e - a);
+  out.set(old.getChannelData(0), o0 - a);
+  const off = s0 - a, F = Math.min(Math.round(sr * 0.01), n >> 1);
+  for (let i = 0; i < n; i++) {
+    const w = i < F ? i / F : i >= n - F ? (n - 1 - i) / F : 1;
+    out[off + i] = out[off + i] * (1 - w) + data[i] * w;
+  }
+  return {out, pos: a / sr};
+}
+let lastRec = null;
+function undoRec() {
+  if (!lastRec || recording) return;
+  stopPlay();
+  const {t, buf, pos} = lastRec;
+  t.buf = buf; t.pos = pos; lastRec = null;
+  say(t.name + 'の録音を、ひとつ前に戻しました');
+  refresh(); store(t);
 }
 
 /* ---------- 読み込み ---------- */
@@ -535,6 +564,7 @@ $('#home').addEventListener('click', () => { const was = !!playing; stopPlay(); 
 $('#recBtn').addEventListener('click', rec);
 $('#lat').addEventListener('input', e => { latMs = +e.target.value; refresh(); storeSettings(); });
 $('#saveMix').addEventListener('click', saveMix);
+$('#undo').addEventListener('click', undoRec);
 [...TR, MASTER].forEach(t => {
   bindFader(t);
   $('#' + t.id + '-m').addEventListener('click', () => { t.mute = !t.mute; applyGain(t); refresh(); storeSettings(); });
@@ -554,7 +584,7 @@ let clr = 0;
 $('#clear').addEventListener('click', e => {
   if (recording) return;
   if (Date.now() - clr > 4000) { clr = Date.now(); e.target.textContent = 'もう一度押すと全部消えます'; setTimeout(() => { e.target.textContent = '全部消す'; }, 4000); return; }
-  stopPlay(); TR.forEach(t => { t.buf = null; t.pos = 0; t.label = ''; store(t); });
+  stopPlay(); lastRec = null; TR.forEach(t => { t.buf = null; t.pos = 0; t.label = ''; store(t); });
   cursor = 0; clr = 0; e.target.textContent = '全部消す'; say('全部消しました'); refresh();
 });
 const ro = new ResizeObserver(() => { layoutScales(); TR.forEach(drawWave); });
