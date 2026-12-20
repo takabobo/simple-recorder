@@ -289,8 +289,17 @@ function ensureCtx() {
   }
   if (ctx.state === 'suspended') ctx.resume();
 }
+/* スマホは画面を消したりほかのアプリへ移ったりすると、マイクが切れることがある。そのときはつなぎ直す */
+let workletReady = false, forceMic = false;
+const micAlive = () => !!stream && stream.getAudioTracks().some(t => t.readyState === 'live');
 async function ensureMic() {
-  if (recNode) return;
+  if (recNode && micAlive() && !forceMic) return;
+  forceMic = false;
+  if (recNode) {
+    try { micSrc.disconnect(); recNode.disconnect(); } catch (e) {}
+    try { stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+    recNode = null; micSrc = null; micAn = null; stream = null;
+  }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
     throw new Error(window.isSecureContext === false ? 'https のアドレスで開いてください' : 'このブラウザでは録音できません');
   stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1}});
@@ -298,8 +307,11 @@ async function ensureMic() {
   const sink = ctx.createGain(); sink.gain.value = 0; sink.connect(ctx.destination);
   try {
     if (!ctx.audioWorklet) throw new Error('no worklet');
-    const url = URL.createObjectURL(new Blob([WORKLET], {type: 'application/javascript'}));
-    await ctx.audioWorklet.addModule(url);
+    if (!workletReady) {
+      const url = URL.createObjectURL(new Blob([WORKLET], {type: 'application/javascript'}));
+      await ctx.audioWorklet.addModule(url);
+      workletReady = true;
+    }
     const node = new AudioWorkletNode(ctx, 'rec3', {numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: 'explicit'});
     node.port.onmessage = e => { if (recording) chunks.push(e.data); };
     recNode = node; setRecOn = on => node.port.postMessage({on});
@@ -373,7 +385,12 @@ function stopPlay(toStart) {
 async function rec() {
   if (recording) { await stopRec(); return; }
   if (!armed) { say('録るトラックの「●」を押してから録音してください'); return; }
-  try { ensureCtx(); say('マイクを準備しています…'); await ensureMic(); }
+  try {
+    ensureCtx(); say('マイクを準備しています…');
+    if (ctx.state !== 'running') { try { await ctx.resume(); } catch (e) {} }
+    if (ctx.state !== 'running') throw new Error('音の準備ができませんでした。ページを読み込み直してください');
+    await ensureMic();
+  }
   catch (e) { say('マイクが使えません。ブラウザのマイク許可を確かめてください（' + (e.message || e.name) + '）'); return; }
   stopPlay();
   if (cursor >= total()) cursor = 0;
@@ -384,6 +401,8 @@ async function rec() {
   recording.srcs = startSources(cursor, at, armed);
   try { wake = await navigator.wakeLock?.request('screen'); } catch (e) {}
   say('録音中…「■」で止めます');
+  const me = recording;
+  setTimeout(() => { if (recording === me && !chunks.length) say('マイクの音が届いていません。「■」で止めて、もう一度「● 録音」を押してください'); }, 2000);
   cancelAnimationFrame(raf); raf = requestAnimationFrame(tick);
   refresh();
 }
@@ -402,6 +421,7 @@ async function stopRec() {
   }
   chunks = []; recording = null; cancelAnimationFrame(raf); clearMeters();
   try { await wake?.release(); } catch (e) {} wake = null;
+  if (!end) { forceMic = true; say('マイクの音が届きませんでした。もう一度「● 録音」を押してください（マイクをつなぎ直します）'); refresh(); return; }
   if (n < ctx.sampleRate * 0.3) { say('録音が短すぎたので、元のままにしました'); refresh(); return; }
   const {out, pos} = punchIn(r.t.buf, r.t.pos, data, r.from, ctx.sampleRate);
   lastRec = {t: r.t, buf: r.t.buf, pos: r.t.pos};
